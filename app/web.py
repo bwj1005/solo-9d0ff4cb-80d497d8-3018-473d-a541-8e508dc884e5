@@ -18,6 +18,7 @@ from .rules import (
     SOURCE_STATUSES,
     ValidationError,
 )
+from .batcher import FinalizationError
 from .service import ConflictError, Service
 from .util import fmt_ts, short_digest
 from . import __version__
@@ -41,7 +42,11 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     @asynccontextmanager
     async def lifespan(app: FastAPI):
         init_db(settings.db_path)
-        yield
+        try:
+            yield
+        finally:
+            # Flush any finalization batches and stop the worker thread.
+            service.close()
 
     app = FastAPI(title=settings.app_title, version=__version__, lifespan=lifespan)
     app.state.settings = settings
@@ -288,6 +293,11 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     def verify_request(request_id: str, actor: str = Form("")) -> RedirectResponse:
         try:
             attempt = service.verify(request_id, actor=actor)
+        except FinalizationError as exc:
+            # Single-attempt constraint violation (attempt aborted) or a
+            # whole-batch rollback (attempt still running): the detail page
+            # renders the reason; no release was shown before success.
+            return redirect(f"/requests/{request_id}", error=str(exc))
         except ConflictError as exc:
             return redirect(f"/requests/{request_id}", error=str(exc))
         except ValidationError as exc:
@@ -295,13 +305,18 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         if attempt["status"] == "allowed":
             return redirect(
                 f"/requests/{request_id}",
-                notice=f"第 {attempt['attempt_no']} 次校验通过，已生成放行记录（绑定快照 digest）",
+                notice=f"第 {attempt['attempt_no']} 次校验通过，结案已随批提交并生成放行记录（绑定快照 digest）",
             )
         reason = "；".join(r["detail"] for r in attempt["reasons_obj"]) or "策略未通过"
         return redirect(
             f"/requests/{request_id}",
-            error=f"第 {attempt['attempt_no']} 次校验拒绝：{reason}",
+            error=f"第 {attempt['attempt_no']} 次校验拒绝（结案已随批提交）：{reason}",
         )
+
+    @app.get("/debug/batcher")
+    def batcher_debug() -> dict[str, int]:
+        """Process-local batching counters (batches vs. COMMITs)."""
+        return service.batcher_stats()
 
     @app.get("/requests/{request_id}/attempts/{attempt_no}", response_class=HTMLResponse)
     def attempt_detail(request: Request, request_id: str, attempt_no: int) -> HTMLResponse:

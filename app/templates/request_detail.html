@@ -82,7 +82,7 @@
 
     {% if a.reasons_obj %}
     <div class="banner error" style="margin-bottom:14px;">
-      <strong>拒绝原因：</strong>
+      <strong>{{ '结案失败原因：' if a.status == 'aborted' else '拒绝原因：' }}</strong>
       <ul style="margin:6px 0 0; padding-left:18px;">
         {% for r in a.reasons_obj %}<li><strong>{{ r.label }}</strong>：{{ r.detail }}</li>{% endfor %}
       </ul>

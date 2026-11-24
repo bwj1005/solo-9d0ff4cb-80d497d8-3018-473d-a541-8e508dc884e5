@@ -19,6 +19,7 @@
     <span class="v">
       {% if attempt.status == 'allowed' %}<span class="pill ok">通过并生成放行记录</span>
       {% elif attempt.status == 'rejected' %}<span class="pill bad">拒绝（未生成放行记录）</span>
+      {% elif attempt.status == 'aborted' %}<span class="pill neutral">中止（结案写入失败，未放行，可重新校验）</span>
       {% else %}<span class="pill warn">{{ attempt.status }}</span>{% endif %}
     </span>
   </div>
@@ -26,7 +27,7 @@
 
 {% if attempt.reasons_obj %}
 <div class="banner error" style="margin-top:16px;">
-  <strong>拒绝原因：</strong>
+  <strong>{{ '结案失败原因：' if attempt.status == 'aborted' else '拒绝原因：' }}</strong>
   <ul style="margin:6px 0 0; padding-left:18px;">
     {% for r in attempt.reasons_obj %}<li><strong>{{ r.label }}</strong>：{{ r.detail }}</li>{% endfor %}
   </ul>

@@ -8,6 +8,13 @@ services:
     environment:
       ADMISSION_DB_PATH: /data/admission.db
       ADMISSION_VERIFY_DELAY_MS: "800"
+      ADMISSION_FINALIZE_BATCH_MAX: "8"
+      ADMISSION_FINALIZE_WAIT_MS: "30"
+      # Test-only seam: a deployment request whose note contains this marker
+      # forces a real UNIQUE constraint violation at finalization, so the
+      # single-attempt rollback (others still commit) can be self-tested from
+      # the deployment requests page. Leave empty to disable.
+      ADMISSION_FAULT_MARKER: "FAULT-INJECT"
       ADMISSION_DEFAULT_ACTOR: "ops"
     volumes:
       - admission-data:/data

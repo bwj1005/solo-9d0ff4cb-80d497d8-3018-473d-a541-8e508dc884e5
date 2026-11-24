@@ -8,8 +8,15 @@ Verification is intentionally a two-phase operation:
    mark the attempt ``running``.  Commit so the in-flight state is visible.
 2. **Evaluate & commit phase** (after the configured observation delay): read
    the live state again only to record *drift*, evaluate the decision from the
-   saved snapshots, and — solely when allowed — insert the release row in the
-   same transaction.  A rejected or aborted attempt can never leave a release.
+   saved snapshots, and — solely when allowed — insert the release row.
+
+Ready attempts do not finalize one transaction each.  They are handed to a
+process-local :class:`~app.batcher.FinalizeBatcher`, which groups up to eight
+attempts (waiting at most 30 ms from the first ready attempt) and writes each
+healthy batch with a single transaction and a single COMMIT.  A constraint
+violation on one attempt is rolled back to a savepoint and the attempt is
+marked ``aborted``; a whole-batch failure rolls everything back and leaves
+every attempt in its pre-finalize state.
 
 Because every rule reads the saved snapshots and the release copies them, a
 later tag re-point or policy edit cannot rewrite a past verdict.
@@ -19,11 +26,13 @@ from __future__ import annotations
 
 import json
 import sqlite3
+import threading
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+from .batcher import FinalizeBatcher
 from .config import Settings
 from .db import connect
 from .rules import (
@@ -57,10 +66,60 @@ class Service:
     def __init__(self, settings: Settings) -> None:
         self.settings = settings
         self.db_path: Path = settings.db_path
+        self._batcher: FinalizeBatcher | None = None
+        self._batcher_lock = threading.Lock()
+        # Test seam: when set, the batcher's next COMMIT raises instead of
+        # committing, simulating a whole-batch write failure.
+        self.commit_fault: Exception | None = None
+        # Test seam: invoked by the batcher when a gathering window opens.
+        self.on_window_armed = None
 
     # ---------------------------------------------------------------- helpers
     def _connect(self) -> sqlite3.Connection:
         return connect(self.db_path)
+
+    def _get_batcher(self) -> FinalizeBatcher:
+        batcher = self._batcher
+        if batcher is None:
+            with self._batcher_lock:
+                if self._batcher is None:
+                    self._batcher = FinalizeBatcher(
+                        self._finalize_attempts,
+                        self.db_path,
+                        max_batch=self.settings.finalize_batch_max,
+                        wait_ms=self.settings.finalize_wait_ms,
+                        commit_fault=lambda: self.commit_fault,
+                        on_window_armed=getattr(self, "on_window_armed", None),
+                    )
+                batcher = self._batcher
+        return batcher
+
+    def close(self) -> None:
+        """Flush pending finalizations and stop the batcher worker."""
+        with self._batcher_lock:
+            batcher = self._batcher
+            self._batcher = None
+        if batcher is not None:
+            batcher.close()
+
+    def batcher_stats(self) -> dict[str, int]:
+        """Process-local batcher counters (batches, commits, failures)."""
+        batcher = self._batcher
+        if batcher is None:
+            return {
+                "batches_flushed": 0,
+                "attempts_finalized": 0,
+                "commits": 0,
+                "single_item_failures": 0,
+                "batch_failures": 0,
+            }
+        return {
+            "batches_flushed": batcher.batches_flushed,
+            "attempts_finalized": batcher.attempts_finalized,
+            "commits": batcher.commits,
+            "single_item_failures": batcher.single_item_failures,
+            "batch_failures": batcher.batch_failures,
+        }
 
     # ---------------------------------------------------------------- digests
     def list_digests(self) -> list[dict[str, Any]]:
@@ -574,159 +633,189 @@ class Service:
 
             time.sleep(delay)
 
-        return self._finalize_attempt(request_id, attempt_no, actor)
+        # Finalization is batched: this attempt joins other attempts that are
+        # ready in the same process and shares one transaction / COMMIT.
+        return self._get_batcher().submit(request_id, attempt_no, actor)
 
-    def _finalize_attempt(self, request_id: str, attempt_no: int, actor: str) -> dict[str, Any]:
-        with self._connect() as conn:
-            conn.execute("BEGIN IMMEDIATE")
-            try:
-                request = conn.execute(
-                    "SELECT * FROM requests WHERE id = ?", (request_id,)
-                ).fetchone()
-                attempt = conn.execute(
-                    "SELECT * FROM attempts WHERE request_id = ? AND attempt_no = ?",
-                    (request_id, attempt_no),
-                ).fetchone()
-                if request is None or attempt is None:
-                    raise ConflictError("校验记录缺失")
-                if attempt["status"] != "running":
-                    raise ConflictError("校验已结束，不能重复提交结果")
+    def _finalize_attempts(
+        self,
+        batch: list[tuple[str, int, str]],
+        conn: sqlite3.Connection,
+    ) -> list[dict[str, Any]]:
+        """Finalize several attempts on the caller's open batch connection.
 
-                tag_snap = read_snapshot(attempt["tag_snapshot"])
-                digest_snap = read_snapshot(attempt["digest_snapshot"])
-                policy_snap = read_snapshot(attempt["policy_snapshot"]) or {}
+        The batcher owns the transaction (and its savepoints); this method
+        only performs the per-attempt reads and writes.  Each attempt still
+        uses its own start-of-attempt snapshots and records its own drift.
+        """
+        return [
+            self._finalize_one(request_id, attempt_no, actor, conn)
+            for request_id, attempt_no, actor in batch
+        ]
 
-                # Live state is consulted *only* to record drift, never to decide.
-                drift: list[dict[str, Any]] = []
-                live_policy = latest_policy(conn)
-                if live_policy.version != int(policy_snap.get("version", -1)):
-                    drift.append(
-                        {
-                            "key": "policy",
-                            "label": "策略已更新",
-                            "snapshot": f"v{policy_snap.get('version')}",
-                            "live": live_policy.label,
-                        }
-                    )
-                live_tag_row = conn.execute(
-                    "SELECT * FROM tags WHERE repository = ? AND tag = ?",
-                    (request["repository"], request["tag"]),
-                ).fetchone()
-                live_tag = dict(live_tag_row) if live_tag_row else None
-                snap_digest = (tag_snap or {}).get("digest")
-                live_digest = (live_tag or {}).get("digest")
-                if tag_snap is None and live_tag is not None:
-                    drift.append(
-                        {
-                            "key": "tag",
-                            "label": "校验开始后标签被登记",
-                            "snapshot": "（未登记）",
-                            "live": live_digest,
-                        }
-                    )
-                elif snap_digest != live_digest:
-                    drift.append(
-                        {
-                            "key": "tag",
-                            "label": "标签已改指向",
-                            "snapshot": snap_digest or "（未登记）",
-                            "live": live_digest or "（已移除）",
-                        }
-                    )
-                if tag_snap is not None and live_tag is not None and tag_snap.get("revision") != live_tag.get("revision"):
-                    drift.append(
-                        {
-                            "key": "tag_revision",
-                            "label": "标签修订号变化",
-                            "snapshot": str(tag_snap.get("revision")),
-                            "live": str(live_tag.get("revision")),
-                        }
-                    )
-                if digest_snap is not None and live_digest:
-                    live_digest_row = conn.execute(
-                        "SELECT source_status, signature_status, signer FROM digests "
-                        "WHERE repository = ? AND digest = ?",
-                        (request["repository"], live_digest),
-                    ).fetchone()
-                    if live_digest_row is not None:
-                        for key, label in (
-                            ("source_status", "当前 digest 构建来源状态变化"),
-                            ("signature_status", "当前 digest 签名状态变化"),
-                            ("signer", "当前 digest 签名者变化"),
-                        ):
-                            if digest_snap.get(key) != live_digest_row[key]:
-                                drift.append(
-                                    {
-                                        "key": f"digest_{key}",
-                                        "label": label,
-                                        "snapshot": str(digest_snap.get(key)),
-                                        "live": str(live_digest_row[key]),
-                                    }
-                                )
+    def _finalize_one(
+        self,
+        request_id: str,
+        attempt_no: int,
+        actor: str,
+        conn: sqlite3.Connection,
+    ) -> dict[str, Any]:
+        request = conn.execute(
+            "SELECT * FROM requests WHERE id = ?", (request_id,)
+        ).fetchone()
+        attempt = conn.execute(
+            "SELECT * FROM attempts WHERE request_id = ? AND attempt_no = ?",
+            (request_id, attempt_no),
+        ).fetchone()
+        if request is None or attempt is None:
+            raise ConflictError("校验记录缺失")
+        if attempt["status"] != "running":
+            raise ConflictError("校验已结束，不能重复提交结果")
 
-                decision: Decision = evaluate(
-                    repository=request["repository"],
-                    tag_name=request["tag"],
-                    tag_snapshot=tag_snap,
-                    digest_snapshot=digest_snap,
-                    policy_snapshot=policy_snap,
-                    expected_digest=request["expected_digest"],
-                )
-                finished_at = utc_now()
-                status = "allowed" if decision.allowed else "rejected"
-                conn.execute(
-                    """
-                    UPDATE attempts
-                       SET status = ?, checks = ?, reasons = ?, drift = ?, finished_at = ?
-                     WHERE request_id = ? AND attempt_no = ?
-                    """,
-                    (
-                        status,
-                        decision.checks_json(),
-                        decision.reasons_json(),
-                        json.dumps(drift, ensure_ascii=False) if drift else None,
-                        finished_at,
-                        request_id,
-                        attempt_no,
-                    ),
-                )
-                if decision.allowed:
-                    release_id = f"REL-{uuid.uuid4().hex[:12].upper()}"
-                    digest_for_release = (tag_snap or {}).get("digest")
-                    if not digest_for_release:
-                        raise ConflictError("放行快照缺少 digest，拒绝生成发布记录")
-                    conn.execute(
-                        """
-                        INSERT INTO releases
-                            (id, request_id, attempt_id, repository, tag, digest,
-                             policy_version, environment, released_at, released_by,
-                             tag_snapshot, digest_snapshot, policy_snapshot)
-                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                        """,
-                        (
-                            release_id,
-                            request_id,
-                            attempt["id"],
-                            request["repository"],
-                            request["tag"],
-                            digest_for_release,
-                            int(policy_snap.get("version", 0)),
-                            request["environment"],
-                            finished_at,
-                            actor,
-                            attempt["tag_snapshot"],
-                            attempt["digest_snapshot"] or "{}",
-                            attempt["policy_snapshot"],
-                        ),
-                    )
-                conn.execute("COMMIT")
-            except Exception:
-                conn.execute("ROLLBACK")
-                raise
-            final = conn.execute(
-                "SELECT * FROM attempts WHERE request_id = ? AND attempt_no = ?",
-                (request_id, attempt_no),
+        # Test-only seam: a note carrying the configured marker forces a real
+        # constraint violation so the single-attempt rollback is exercisable.
+        marker = self.settings.fault_marker
+        if marker and request["note"] and marker in request["note"]:
+            # A duplicate (request_id, attempt_no) violates the real UNIQUE
+            # constraint on attempts; the batcher catches the IntegrityError
+            # and aborts only this attempt.
+            conn.execute(
+                "INSERT INTO attempts (request_id, attempt_no, status, tag_snapshot, "
+                "policy_snapshot, started_at, actor) VALUES (?, ?, 'running', '{}', '{}', ?, ?)",
+                (request_id, attempt_no, utc_now(), actor),
+            )
+
+        tag_snap = read_snapshot(attempt["tag_snapshot"])
+        digest_snap = read_snapshot(attempt["digest_snapshot"])
+        policy_snap = read_snapshot(attempt["policy_snapshot"]) or {}
+
+        # Live state is consulted *only* to record drift, never to decide.
+        drift: list[dict[str, Any]] = []
+        live_policy = latest_policy(conn)
+        if live_policy.version != int(policy_snap.get("version", -1)):
+            drift.append(
+                {
+                    "key": "policy",
+                    "label": "策略已更新",
+                    "snapshot": f"v{policy_snap.get('version')}",
+                    "live": live_policy.label,
+                }
+            )
+        live_tag_row = conn.execute(
+            "SELECT * FROM tags WHERE repository = ? AND tag = ?",
+            (request["repository"], request["tag"]),
+        ).fetchone()
+        live_tag = dict(live_tag_row) if live_tag_row else None
+        snap_digest = (tag_snap or {}).get("digest")
+        live_digest = (live_tag or {}).get("digest")
+        if tag_snap is None and live_tag is not None:
+            drift.append(
+                {
+                    "key": "tag",
+                    "label": "校验开始后标签被登记",
+                    "snapshot": "（未登记）",
+                    "live": live_digest,
+                }
+            )
+        elif snap_digest != live_digest:
+            drift.append(
+                {
+                    "key": "tag",
+                    "label": "标签已改指向",
+                    "snapshot": snap_digest or "（未登记）",
+                    "live": live_digest or "（已移除）",
+                }
+            )
+        if tag_snap is not None and live_tag is not None and tag_snap.get("revision") != live_tag.get("revision"):
+            drift.append(
+                {
+                    "key": "tag_revision",
+                    "label": "标签修订号变化",
+                    "snapshot": str(tag_snap.get("revision")),
+                    "live": str(live_tag.get("revision")),
+                }
+            )
+        if digest_snap is not None and live_digest:
+            live_digest_row = conn.execute(
+                "SELECT source_status, signature_status, signer FROM digests "
+                "WHERE repository = ? AND digest = ?",
+                (request["repository"], live_digest),
             ).fetchone()
+            if live_digest_row is not None:
+                for key, label in (
+                    ("source_status", "当前 digest 构建来源状态变化"),
+                    ("signature_status", "当前 digest 签名状态变化"),
+                    ("signer", "当前 digest 签名者变化"),
+                ):
+                    if digest_snap.get(key) != live_digest_row[key]:
+                        drift.append(
+                            {
+                                "key": f"digest_{key}",
+                                "label": label,
+                                "snapshot": str(digest_snap.get(key)),
+                                "live": str(live_digest_row[key]),
+                            }
+                        )
+
+        decision: Decision = evaluate(
+            repository=request["repository"],
+            tag_name=request["tag"],
+            tag_snapshot=tag_snap,
+            digest_snapshot=digest_snap,
+            policy_snapshot=policy_snap,
+            expected_digest=request["expected_digest"],
+        )
+        finished_at = utc_now()
+        status = "allowed" if decision.allowed else "rejected"
+        conn.execute(
+            """
+            UPDATE attempts
+               SET status = ?, checks = ?, reasons = ?, drift = ?, finished_at = ?
+             WHERE request_id = ? AND attempt_no = ?
+            """,
+            (
+                status,
+                decision.checks_json(),
+                decision.reasons_json(),
+                json.dumps(drift, ensure_ascii=False) if drift else None,
+                finished_at,
+                request_id,
+                attempt_no,
+            ),
+        )
+        if decision.allowed:
+            release_id = f"REL-{uuid.uuid4().hex[:12].upper()}"
+            digest_for_release = (tag_snap or {}).get("digest")
+            if not digest_for_release:
+                raise ConflictError("放行快照缺少 digest，拒绝生成发布记录")
+            conn.execute(
+                """
+                INSERT INTO releases
+                    (id, request_id, attempt_id, repository, tag, digest,
+                     policy_version, environment, released_at, released_by,
+                     tag_snapshot, digest_snapshot, policy_snapshot)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    release_id,
+                    request_id,
+                    attempt["id"],
+                    request["repository"],
+                    request["tag"],
+                    digest_for_release,
+                    int(policy_snap.get("version", 0)),
+                    request["environment"],
+                    finished_at,
+                    actor,
+                    attempt["tag_snapshot"],
+                    attempt["digest_snapshot"] or "{}",
+                    attempt["policy_snapshot"],
+                ),
+            )
+        final = conn.execute(
+            "SELECT * FROM attempts WHERE request_id = ? AND attempt_no = ?",
+            (request_id, attempt_no),
+        ).fetchone()
         hydrated = self._hydrate_attempt(dict(final))
         hydrated["repository"] = request["repository"]
         hydrated["tag"] = request["tag"]

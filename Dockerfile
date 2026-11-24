@@ -15,7 +15,9 @@ RUN pip install --no-cache-dir -r requirements.txt
 COPY app ./app
 
 ENV ADMISSION_DB_PATH=/data/admission.db \
-    ADMISSION_VERIFY_DELAY_MS=500
+    ADMISSION_VERIFY_DELAY_MS=500 \
+    ADMISSION_FINALIZE_BATCH_MAX=8 \
+    ADMISSION_FINALIZE_WAIT_MS=30
 
 RUN mkdir -p /data && chown -R app:app /app /data
 USER app
